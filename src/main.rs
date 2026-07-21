@@ -1,306 +1,387 @@
-use steno::build_codec;
-use steno::learn::{UsageStats, suggest_code};
-use steno::config::usage_path;
-use rmcp::{
-    handler::server::{wrapper::Parameters, ServerHandler},
-    model::{ServerInfo, ServerCapabilities},
-    schemars,
-    tool,
-    tool_router,
-    tool_handler,
-    service::ServiceExt,
-    transport::stdio,
-};
-use serde::{Deserialize, Serialize};
+use clap::{Parser, Subcommand};
 use std::collections::HashSet;
+use std::io::{self, Read};
+use steno::build_codec;
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-struct TextParams {
-    #[schemars(description = "Text to process")]
-    text: String,
+#[derive(Parser)]
+#[command(
+    name = "steno",
+    about = "Compress anything going into your LLM. Less tokens, same meaning.",
+    version
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-struct LearnParams {
-    #[schemars(description = "Corpus text to learn phrases from")]
-    text: Option<String>,
-    #[schemars(description = "Path to file or directory to learn from (recursively reads .py, .rs, .go, .toml, .md files)")]
-    path: Option<String>,
+#[derive(Subcommand)]
+enum Commands {
+    /// Compress text from stdin or a file
+    Compress {
+        /// Input file (omit to read from stdin)
+        file: Option<std::path::PathBuf>,
+    },
+    /// Decompress steno-compressed text from stdin or a file
+    Decompress {
+        /// Input file (omit to read from stdin)
+        file: Option<std::path::PathBuf>,
+    },
+    /// Show compression stats without compressing
+    Stats {
+        /// Input file (omit to read from stdin)
+        file: Option<std::path::PathBuf>,
+    },
+    /// Manage dictionary packs
+    Dict {
+        #[command(subcommand)]
+        action: DictCommands,
+    },
+    /// Show cumulative compression savings
+    Gain,
+    /// Analyze text and record phrase frequencies for dictionary suggestions
+    Learn {
+        /// Input file (omit to read from stdin)
+        file: Option<std::path::PathBuf>,
+    },
+    /// Show frequently-used phrases not yet in any dictionary
+    Suggest {
+        /// Number of suggestions to show (default: 20)
+        #[arg(long, default_value = "20")]
+        top: usize,
+        /// Minimum occurrences before a phrase is suggested (default: 3)
+        #[arg(long, default_value = "3")]
+        min: u64,
+        /// Auto-add all suggestions to personal dictionary without prompting
+        #[arg(long)]
+        add: bool,
+    },
+    /// Start the MCP server (Phase 3)
+    Serve,
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-struct SuggestParams {
-    #[schemars(description = "Minimum occurrence count for suggestions")]
-    min_count: Option<u64>,
-    #[schemars(description = "Maximum number of suggestions to return")]
-    top_n: Option<usize>,
+#[derive(Subcommand)]
+enum DictCommands {
+    /// List installed dictionary packs
+    List,
+    /// Install a dictionary pack from a file
+    Add {
+        /// Path to the .toml dictionary pack
+        path: std::path::PathBuf,
+    },
+    /// Remove an installed dictionary pack by name
+    Remove {
+        /// Pack name (as in the [meta] name field)
+        name: String,
+    },
+    /// Add a single entry to your personal dictionary
+    PersonalAdd {
+        /// The phrase to compress (e.g. "in order to")
+        phrase: String,
+        /// The short code to replace it with (e.g. "→")
+        code: String,
+    },
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-struct DictAddParams {
-    #[schemars(description = "Phrase to compress")]
-    phrase: String,
-    #[schemars(description = "Short code to replace it with")]
-    code: String,
-}
-
-#[derive(Clone)]
-struct ToolServer;
-
-fn get_personal_dict_path() -> std::path::PathBuf {
-    steno::config::config_dir().join("personal.toml")
-}
-
-fn read_personal_dict() -> std::collections::HashMap<String, String> {
-    let path = get_personal_dict_path();
-    if !path.exists() {
-        return std::collections::HashMap::new();
-    }
-    let content = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => return std::collections::HashMap::new(),
-    };
-    let table: toml::Table = match toml::from_str(&content) {
-        Ok(t) => t,
-        Err(_) => return std::collections::HashMap::new(),
-    };
-    let entries = match table.get("entries").and_then(|e| e.as_table()) {
-        Some(e) => e,
-        None => return std::collections::HashMap::new(),
-    };
-    entries
-        .iter()
-        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-        .collect()
-}
-
-fn write_personal_dict(entries: &std::collections::HashMap<String, String>) -> Result<(), String> {
-    let path = get_personal_dict_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let mut table = toml::Table::new();
-    let mut meta = toml::Table::new();
-    meta.insert("name".into(), toml::Value::String("personal".into()));
-    meta.insert("description".into(), toml::Value::String("Personal custom entries".into()));
-    meta.insert("author".into(), toml::Value::String("aikmv-agent".into()));
-    meta.insert("version".into(), toml::Value::String("1.0.0".into()));
-    table.insert("meta".into(), toml::Value::Table(meta));
-    let entries_table: toml::Table = entries
-        .iter()
-        .map(|(k, v)| (k.clone(), toml::Value::String(v.clone())))
-        .collect();
-    table.insert("entries".into(), toml::Value::Table(entries_table));
-    let content = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
-    std::fs::write(&path, content).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[tool_router]
-impl ToolServer {
-    #[tool(name = "compress", description = "Compress text to reduce LLM token usage (20-70% savings)")]
-    fn compress(
-        &self,
-        Parameters(TextParams { text }): Parameters<TextParams>,
-    ) -> String {
-        let codec = build_codec();
-        match codec.compress(&text) {
-            Ok(out) => format!(
-                "{}\n\n<!-- steno: {:.1}% saved ({} → {} chars) -->",
-                out.text, out.ratio(), out.original_len, out.compressed_len
-            ),
-            Err(e) => format!("error: {}", e),
+fn read_input(file: Option<std::path::PathBuf>) -> Result<String, String> {
+    match file {
+        Some(path) => std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {:?}: {}", path, e)),
+        None => {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("cannot read stdin: {}", e))?;
+            Ok(buf)
         }
     }
+}
 
-    #[tool(name = "decompress", description = "Restore compressed text to original")]
-    fn decompress(
-        &self,
-        Parameters(TextParams { text }): Parameters<TextParams>,
-    ) -> String {
-        let codec = build_codec();
-        match codec.decompress(&text) {
-            Ok(original) => original,
-            Err(e) => format!("error: {}", e),
+fn die(msg: impl std::fmt::Display) -> ! {
+    eprintln!("steno: {}", msg);
+    std::process::exit(1);
+}
+
+fn main() {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Compress { file } => {
+            let input = read_input(file).unwrap_or_else(|e| die(e));
+            let codec = build_codec();
+            match codec.compress(&input) {
+                Ok(out) => {
+                    // Record gain before printing so a pipe doesn't interfere
+                    let gain_path = steno::config::gain_path();
+                    steno::config::ensure_dirs().ok();
+                    let mut stats = steno::gain::GainStats::load(&gain_path);
+                    stats.record(out.original_len, out.compressed_len, &gain_path);
+                    print!("{}", out.text);
+                }
+                Err(e) => die(e),
+            }
         }
-    }
 
-    #[tool(name = "stats", description = "Show compression stats without modifying text")]
-    fn stats(
-        &self,
-        Parameters(TextParams { text }): Parameters<TextParams>,
-    ) -> String {
-        let codec = build_codec();
-        match codec.compress(&text) {
-            Ok(out) => format!(
-                "original:   {} chars\ncompressed: {} chars\nsaved:      {:.1}%",
-                out.original_len, out.compressed_len, out.ratio()
-            ),
-            Err(e) => format!("error: {}", e),
+        Commands::Decompress { file } => {
+            let input = read_input(file).unwrap_or_else(|e| die(e));
+            let codec = build_codec();
+            match codec.decompress(&input) {
+                Ok(out) => print!("{}", out),
+                Err(e) => die(e),
+            }
         }
-    }
 
-    #[tool(name = "learn", description = "Learn phrases from corpus text to build personalized compression dictionary")]
-    fn learn(
-        &self,
-        Parameters(LearnParams { text, path }): Parameters<LearnParams>,
-    ) -> String {
-        let mut input_text = String::new();
+        Commands::Stats { file } => {
+            let input = read_input(file).unwrap_or_else(|e| die(e));
+            let codec = build_codec();
+            match codec.compress(&input) {
+                Ok(out) => {
+                    eprintln!("Original:   {} bytes", out.original_len);
+                    eprintln!("Compressed: {} bytes", out.compressed_len);
+                    eprintln!("Saved:      {:.1}%", out.ratio());
+                }
+                Err(steno::codec::StenoError::AlreadyCompressed) => {
+                    eprintln!("This text is already steno-compressed.");
+                    eprintln!("Run `steno decompress` first to see original stats.");
+                }
+                Err(e) => die(e),
+            }
+        }
 
-        // Collect text from path if provided
-        if let Some(p) = path {
-            let path = std::path::Path::new(&p);
-            if !path.exists() {
-                return format!("error: path does not exist: {}", p);
+        Commands::Dict { action } => match action {
+            DictCommands::List => {
+                let dir = steno::config::dicts_dir();
+                if !dir.exists() {
+                    println!("No packs installed. ({})", dir.display());
+                    return;
+                }
+                let mut found = false;
+                for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| die(e)).flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("toml") {
+                        println!("{}", path.file_name().unwrap().to_string_lossy());
+                        found = true;
+                    }
+                }
+                if !found {
+                    println!("No packs installed.");
+                }
             }
 
-            let extensions = ["py", "rs", "go", "toml", "md", "txt", "json", "yaml", "yml", "sql", "js", "ts", "jsx", "tsx"];
+            DictCommands::Add { path } => {
+                steno::dictionary::load_file(&path).unwrap_or_else(|e| die(e));
+                let dest_dir = steno::config::dicts_dir();
+                steno::config::ensure_dirs().unwrap_or_else(|e| die(e));
+                let dest = dest_dir.join(path.file_name().unwrap_or_else(|| die("invalid file name")));
+                std::fs::copy(&path, &dest).unwrap_or_else(|e| die(e));
+                println!("Installed: {}", dest.display());
+            }
 
-            if path.is_dir() {
-                let mut count = 0;
-                for ext in &extensions {
-                    if let Ok(entries) = glob::glob(&format!("{}/**/*.{}", p, ext)) {
-                        for entry in entries.flatten() {
-                            if let Ok(content) = std::fs::read_to_string(&entry) {
-                                input_text.push_str(&content);
-                                input_text.push('\n');
-                                count += 1;
+            DictCommands::Remove { name } => {
+                let dir = steno::config::dicts_dir();
+                let target = dir.join(format!("{}.toml", name));
+                if !target.exists() {
+                    die(format!("pack not found: {}", name));
+                }
+                std::fs::remove_file(&target).unwrap_or_else(|e| die(e));
+                println!("Removed: {}", name);
+            }
+
+            DictCommands::PersonalAdd { phrase, code } => {
+                let path = steno::config::personal_dict_path();
+                steno::config::ensure_dirs().unwrap_or_else(|e| die(e));
+
+                // Load existing personal.toml or create a default skeleton
+                let mut table: toml::Table = if path.exists() {
+                    let content = std::fs::read_to_string(&path)
+                        .unwrap_or_else(|e| die(format!("cannot read personal.toml: {}", e)));
+                    toml::from_str(&content)
+                        .unwrap_or_else(|e| die(format!("invalid personal.toml: {}", e)))
+                } else {
+                    let mut meta = toml::Table::new();
+                    meta.insert("name".into(), toml::Value::String("personal".into()));
+                    meta.insert("description".into(), toml::Value::String("Personal custom entries".into()));
+                    meta.insert("author".into(), toml::Value::String("user".into()));
+                    meta.insert("version".into(), toml::Value::String("1.0.0".into()));
+                    meta.insert("language".into(), toml::Value::String("en".into()));
+                    let mut t = toml::Table::new();
+                    t.insert("meta".into(), toml::Value::Table(meta));
+                    t.insert("entries".into(), toml::Value::Table(toml::Table::new()));
+                    t
+                };
+
+                // Add entry to [entries] table
+                let entries = table
+                    .entry("entries")
+                    .or_insert(toml::Value::Table(toml::Table::new()))
+                    .as_table_mut()
+                    .unwrap_or_else(|| die("malformed [entries] section in personal.toml"));
+                entries.insert(phrase.clone(), toml::Value::String(code.clone()));
+
+                // Write back
+                let content = toml::to_string_pretty(&table)
+                    .unwrap_or_else(|e| die(format!("cannot serialize personal.toml: {}", e)));
+                std::fs::write(&path, content)
+                    .unwrap_or_else(|e| die(format!("cannot write personal.toml: {}", e)));
+
+                println!("Added: {:?} → {:?}", phrase, code);
+                println!("Personal dict: {}", path.display());
+            }
+        },
+
+        Commands::Gain => {
+            let path = steno::config::gain_path();
+            let stats = steno::gain::GainStats::load(&path);
+            if stats.total_runs == 0 {
+                println!("No compression runs recorded yet. Run `steno compress` first.");
+            } else {
+                println!("Steno gain report");
+                println!("-----------------");
+                println!("Runs:      {}", stats.total_runs);
+                println!("Original:  {} bytes", stats.total_original_bytes);
+                println!("Saved:     {} bytes  ({:.1}%)", stats.bytes_saved(), stats.percent_saved());
+            }
+        }
+
+        Commands::Learn { file } => {
+            let input = read_input(file).unwrap_or_else(|e| die(e));
+            let usage_path = steno::config::usage_path();
+            steno::config::ensure_dirs().unwrap_or_else(|e| die(e));
+
+            let mut stats = steno::learn::UsageStats::load(&usage_path);
+            let before = stats.total_phrases();
+            stats.learn_text(&input);
+            let after = stats.total_phrases();
+            stats.save(&usage_path);
+
+            let new_phrases = after.saturating_sub(before);
+            eprintln!("Learned from {} chars of text.", input.len());
+            eprintln!("Tracked phrases: {} total (+{} new)", after, new_phrases);
+            eprintln!("Run `steno suggest` to see top candidates for your dictionary.");
+        }
+
+        Commands::Suggest { top, min, add } => {
+            let usage_path = steno::config::usage_path();
+            let stats = steno::learn::UsageStats::load(&usage_path);
+
+            if stats.total_phrases() == 0 {
+                println!("No usage data yet. Run `steno learn <file>` on your common prompts first.");
+                return;
+            }
+
+            let codec = build_codec();
+            // Build combined dict from codec for filtering
+            let combined = {
+                let mut d = codec.core_dict.clone();
+                for (k, v) in &codec.domain_dict.entries {
+                    d.entries.insert(k.clone(), v.clone());
+                }
+                d
+            };
+
+            // Collect all already-assigned codes so suggest_code() can dedup
+            let mut existing_codes: HashSet<String> = combined.entries.values().cloned().collect();
+            // Also include codes already in personal.toml
+            let personal_path = steno::config::personal_dict_path();
+            if personal_path.exists() {
+                if let Ok(content) = std::fs::read_to_string(&personal_path) {
+                    if let Ok(t) = toml::from_str::<toml::Table>(&content) {
+                        if let Some(toml::Value::Table(entries)) = t.get("entries") {
+                            for v in entries.values() {
+                                if let toml::Value::String(code) = v {
+                                    existing_codes.insert(code.clone());
+                                }
                             }
                         }
                     }
                 }
-                if count == 0 {
-                    return format!("no supported files found in: {}", p);
-                }
-            } else if let Some(ext) = path.extension() {
-                let ext_str = ext.to_string_lossy().to_lowercase();
-                if extensions.contains(&ext_str.as_str()) {
-                    if let Ok(content) = std::fs::read_to_string(path) {
-                        input_text = content;
+            }
+
+            let suggestions = stats.suggestions(&combined, top, min);
+
+            if suggestions.is_empty() {
+                println!("No phrases qualify yet (need {} occurrences minimum).", min);
+                println!("Run `steno learn` on more text, or lower --min.");
+                return;
+            }
+
+            if add {
+                // Auto-add all suggestions to personal.toml
+                let personal_path = steno::config::personal_dict_path();
+                let mut table: toml::Table = if personal_path.exists() {
+                    let content = std::fs::read_to_string(&personal_path)
+                        .unwrap_or_else(|e| die(format!("cannot read personal.toml: {}", e)));
+                    toml::from_str(&content)
+                        .unwrap_or_else(|e| die(format!("invalid personal.toml: {}", e)))
+                } else {
+                    let mut meta = toml::Table::new();
+                    meta.insert("name".into(), toml::Value::String("personal".into()));
+                    meta.insert("description".into(), toml::Value::String("Personal custom entries".into()));
+                    meta.insert("author".into(), toml::Value::String("user".into()));
+                    meta.insert("version".into(), toml::Value::String("1.0.0".into()));
+                    meta.insert("language".into(), toml::Value::String("en".into()));
+                    let mut t = toml::Table::new();
+                    t.insert("meta".into(), toml::Value::Table(meta));
+                    t.insert("entries".into(), toml::Value::Table(toml::Table::new()));
+                    t
+                };
+
+                let entries = table
+                    .entry("entries")
+                    .or_insert(toml::Value::Table(toml::Table::new()))
+                    .as_table_mut()
+                    .unwrap_or_else(|| die("malformed [entries] in personal.toml"));
+
+                for (phrase, count) in &suggestions {
+                    let base_code: String = phrase
+                        .split_whitespace()
+                        .filter_map(|w| w.chars().next())
+                        .collect();
+                    let code = steno::learn::suggest_code(phrase, &existing_codes);
+                    existing_codes.insert(code.clone());
+                    entries.insert(phrase.clone(), toml::Value::String(code.clone()));
+                    if code != base_code {
+                        println!("Added: {:?} ({} uses) → {:?}  [renamed: {} → {}]", phrase, count, code, base_code, code);
                     } else {
-                        return format!("error: could not read file: {}", p);
+                        println!("Added: {:?} ({} uses) → {:?}", phrase, count, code);
                     }
-                } else {
-                    return format!("error: unsupported file extension: {}. supported: {:?}", ext_str, extensions);
                 }
+
+                let content = toml::to_string_pretty(&table)
+                    .unwrap_or_else(|e| die(format!("cannot serialize personal.toml: {}", e)));
+                std::fs::write(&personal_path, content)
+                    .unwrap_or_else(|e| die(format!("cannot write personal.toml: {}", e)));
+                println!("\n{} entries added. Review with: steno dict list", suggestions.len());
+                println!("Edit codes in: {}", personal_path.display());
             } else {
-                // Try reading as text anyway
-                if let Ok(content) = std::fs::read_to_string(path) {
-                    input_text = content;
-                } else {
-                    return format!("error: could not read file: {}", p);
+                // Display-only mode
+                println!("{:<40} {:>6}  {:<12}", "Phrase", "Uses", "Proposed code");
+                println!("{}", "-".repeat(62));
+                let mut display_codes = existing_codes.clone();
+                for (phrase, count) in &suggestions {
+                    let base_code: String = phrase
+                        .split_whitespace()
+                        .filter_map(|w| w.chars().next())
+                        .collect();
+                    let code = steno::learn::suggest_code(phrase, &display_codes);
+                    display_codes.insert(code.clone());
+                    if code != base_code {
+                        println!("{:<40} {:>6}  {:<12}  [renamed: {} → {}]", phrase, count, code, base_code, code);
+                    } else {
+                        println!("{:<40} {:>6}  {:<12}", phrase, count, code);
+                    }
                 }
+                println!("\nTo add all: steno suggest --add");
+                println!("To add one: steno dict personal-add \"phrase\" \"code\"");
             }
         }
 
-        // Use provided text if path not provided
-        if input_text.is_empty() {
-            if let Some(t) = text {
-                input_text = t;
-            }
-        }
-
-        if input_text.is_empty() {
-            return "error: no text provided. provide text= or path= parameter".to_string();
-        }
-
-        let usage_path = usage_path();
-        let _ = std::fs::create_dir_all(usage_path.parent().unwrap_or(&std::path::PathBuf::from(".")));
-
-        let mut stats = UsageStats::load(&usage_path);
-        let before = stats.total_phrases();
-        stats.learn_text(&input_text);
-        let after = stats.total_phrases();
-        stats.save(&usage_path);
-
-        format!(
-            "learned:    {} chars\ntracked:    {} total (+{} new)\nstored:     {}\nnext:       use steno_suggest to see top phrases for your dictionary",
-            input_text.len(), after, after.saturating_sub(before), usage_path.display()
-        )
-    }
-
-    #[tool(name = "suggest", description = "Show top learned phrases with suggested short codes")]
-    fn suggest(
-        &self,
-        Parameters(SuggestParams { min_count, top_n }): Parameters<SuggestParams>,
-    ) -> String {
-        let min = min_count.unwrap_or(3);
-        let top = top_n.unwrap_or(20);
-
-        let stats_path = usage_path();
-        if !stats_path.exists() {
-            return "no usage data yet. run steno_learn first".to_string();
-        }
-
-        let stats = UsageStats::load(&stats_path);
-        if stats.total_phrases() == 0 {
-            return "no phrases tracked yet".to_string();
-        }
-
-        let codec = build_codec();
-        let dict = &codec.core_dict;
-
-        let suggestions = stats.suggestions(dict, top, min);
-        if suggestions.is_empty() {
-            return format!(
-                "no phrases meet threshold (min={}). learn more text or lower --min_count",
-                min
-            );
-        }
-
-        let mut existing: HashSet<String> = dict.entries.values().cloned().collect();
-        for v in read_personal_dict().values() {
-            existing.insert(v.clone());
-        }
-
-        let mut lines = vec![
-            format!("{:<45} {:>6}  {}", "Phrase", "Uses", "Suggested code"),
-            "-".repeat(65),
-        ];
-
-        for (phrase, count) in suggestions {
-            let code = suggest_code(&phrase, &existing);
-            existing.insert(code.clone());
-            lines.push(format!("{:<45} {:>6}  {}", phrase, count, code));
-        }
-
-        lines.push(format!(
-            "\nadd all:   use steno_dict_add with {{phrase, code}} for each entry"
-        ));
-        lines.join("\n")
-    }
-
-    #[tool(name = "dict_add", description = "Add a phrase→code entry to the personal compression dictionary")]
-    fn dict_add(
-        &self,
-        Parameters(DictAddParams { phrase, code }): Parameters<DictAddParams>,
-    ) -> String {
-        let mut entries = read_personal_dict();
-        entries.insert(phrase.clone(), code.clone());
-
-        match write_personal_dict(&entries) {
-            Ok(_) => {
-                let path = get_personal_dict_path();
-                format!("added: {} → {}\nfile: {}", phrase, code, path.display())
-            }
-            Err(e) => format!("error: {}", e),
+        Commands::Serve => {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(steno::mcp::server::run())
+                .unwrap_or_else(|e| die(e));
         }
     }
-}
-
-#[tool_handler(name = "aikmv-agent", version = "1.0.0")]
-impl ServerHandler for ToolServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .build(),
-        )
-    }
-}
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    ToolServer.serve(stdio()).await?.waiting().await?;
-    Ok(())
 }

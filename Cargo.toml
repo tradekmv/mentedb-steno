@@ -6,11 +6,25 @@ description = "Steno compression with MenteDB storage backend"
 license = "MIT"
 repository = "https://github.com/tradekmv/mentedb-steno"
 
+[lib]
+name = "steno"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mentedb-steno"
+path = "src/main.rs"
+
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-anyhow = "1"
-toml = "0.8"
+clap = { version = "4", features = ["derive"] }
 dirs = "5"
+hex = "0.4"
+rmcp = { version = "1", features = ["server", "transport-io", "macros"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "io-std", "macros"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # MenteDB dependencies
 mentedb-core = "0.20"

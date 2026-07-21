@@ -20,7 +20,7 @@
 
 use crate::dictionary::DictionarySet;
 use mentedb_core::memory::MemoryType;
-use mentedb_core::types::{AgentId, MemoryId, PageId};
+use mentedb_core::types::AgentId;
 use mentedb_storage::StorageEngine;
 use std::path::Path;
 
@@ -50,7 +50,7 @@ pub fn load_from_storage<P: AsRef<Path>>(data_dir: P) -> Result<DictionarySet, S
 
                 // Parse "phrase|code" from content
                 if let Some((phrase, code)) = parse_entry(&node.content) {
-                    dict.entries.insert(phrase, code.clone());
+                    dict.entries.insert(phrase.clone(), code.clone());
                     dict.reverse.insert(code, phrase);
                 }
             }
